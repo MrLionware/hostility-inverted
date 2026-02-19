@@ -1,0 +1,16 @@
+{
+  "required": true,
+  "package": "com.calebrubiano.hostilityinverted.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": [
+    "MobEntityTargetMixin",
+    "LivingEntityAggroMixin",
+    "WardenEntityPassiveMixin"
+  ],
+  "client": [
+    "ClientPlayerSprintMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

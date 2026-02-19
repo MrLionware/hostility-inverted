@@ -1,0 +1,16 @@
+name: HostilityInverted
+version: '${version}'
+main: com.calebrubiano.hostilityinverted.paper.HostilityInvertedPaperPlugin
+author: Caleb Rubiano
+description: Flips passive/hostile mob behavior, enables pillager/witch trading, and lets players join illager raids.
+api-version: '1.21'
+commands:
+  hostilityinverted:
+    description: Admin diagnostics for Hostility Inverted.
+    usage: /hostilityinverted status [player]
+    permission: hostilityinverted.admin
+    aliases: [hi]
+permissions:
+  hostilityinverted.admin:
+    description: Allows using /hostilityinverted status.
+    default: op

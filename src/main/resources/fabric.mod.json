@@ -1,0 +1,28 @@
+{
+    "schemaVersion": 1,
+    "id": "hostility_inverted",
+    "version": "${version}",
+    "name": "Hostility Inverted",
+    "icon": "assets/hostility_inverted/icon.png",
+    "description": "Flips passive/hostile mob behavior, enables pillager/witch trading, and lets players join illager raids.",
+    "authors": [
+        "Caleb Rubiano"
+    ],
+    "contact": {},
+    "license": "MIT",
+    "environment": "*",
+    "entrypoints": {
+        "main": [
+            "com.calebrubiano.hostilityinverted.HostilityInvertedMod"
+        ]
+    },
+    "mixins": [
+        "hostility_inverted.mixins.json"
+    ],
+    "depends": {
+        "fabricloader": ">=0.18.2",
+        "minecraft": "~1.21.11",
+        "java": ">=21",
+        "fabric-api": "*"
+    }
+}
