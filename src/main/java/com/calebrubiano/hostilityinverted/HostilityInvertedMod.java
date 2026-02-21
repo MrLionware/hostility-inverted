@@ -1,6 +1,7 @@
 package com.calebrubiano.hostilityinverted;
 
 import net.minecraft.block.BlockState;
+import net.minecraft.block.BedBlock;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
@@ -8,11 +9,14 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.fabricmc.fabric.api.event.player.UseEntityCallback;
 import net.minecraft.command.argument.EntityArgumentType;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.EntityType;
 import net.minecraft.entity.EquipmentSlot;
 import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.SpawnReason;
 import net.minecraft.entity.SpawnGroup;
 import net.minecraft.entity.attribute.EntityAttributeInstance;
 import net.minecraft.entity.attribute.EntityAttributes;
@@ -38,6 +42,7 @@ import net.minecraft.server.world.ServerWorld;
 import net.minecraft.text.Text;
 import net.minecraft.util.ActionResult;
 import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.math.MathHelper;
@@ -65,9 +70,17 @@ public class HostilityInvertedMod implements ModInitializer {
     private static final String LIGHT_INVERSION_BLINDNESS_TAG = "hostility_inverted_light_blindness";
     private static final String LIGHT_INVERSION_DEBUG_TAG = "hostility_inverted_light_debug";
     private static final String SUNLIGHT_BURN_TAG = "hostility_inverted_sun_burning";
+    private static final String PROVOKED_HOSTILE_TAG = "hostility_inverted_provoked_hostile";
 
     private static final int PASSIVE_UPDATE_INTERVAL_TICKS = 2;
     private static final int RAID_UPDATE_INTERVAL_TICKS = 10;
+    private static final int PASSIVE_DAY_SPAWN_BOOST_INTERVAL_TICKS = 20;
+    private static final int PASSIVE_DAY_SPAWN_ATTEMPTS_PER_PLAYER = 2;
+    private static final int PASSIVE_DAY_SPAWN_MIN_DISTANCE = 24;
+    private static final int PASSIVE_DAY_SPAWN_MAX_DISTANCE = 48;
+    private static final int PASSIVE_DAY_SPAWN_POSITION_TRIES = 8;
+    private static final int PASSIVE_DAY_SPAWN_MAX_NEARBY = 28;
+    private static final int INVERTED_SLEEP_ANIMATION_TICKS = 30;
     private static final int PASSIVE_ATTACK_INTERVAL_TICKS = 20;
     private static final int PASSIVE_PATH_REFRESH_INTERVAL_TICKS = 10;
     private static final int SUNLIGHT_BURN_SECONDS = 8;
@@ -165,6 +178,7 @@ public class HostilityInvertedMod implements ModInitializer {
     private static final float PASSIVE_MAX_DAMAGE = 16.0F;
     private static final double PASSIVE_CHASE_SPEED_MULTIPLIER = 1.0;
     private static final double VILLAGER_CHASE_SPEED_MULTIPLIER = 0.55;
+    private static final double VILLAGER_FEAR_SCAN_RANGE = 24.0;
 
     private static final double ALLY_RAID_RADIUS = 32.0;
     private static final double ALLY_RAID_RADIUS_SQUARED = ALLY_RAID_RADIUS * ALLY_RAID_RADIUS;
@@ -177,6 +191,13 @@ public class HostilityInvertedMod implements ModInitializer {
         Items.FERMENTED_SPIDER_EYE,
         Items.SUGAR
     };
+    private static final EntityType<?>[] DAYTIME_PASSIVE_BOOST_TYPES = new EntityType[] {
+        EntityType.SHEEP,
+        EntityType.COW,
+        EntityType.PIG,
+        EntityType.CHICKEN,
+        EntityType.RABBIT
+    };
     private static final Map<UUID, Double> LIGHT_INVERSION_STRENGTHS = new HashMap<>();
     private static final Map<UUID, Long> LIGHT_INVERSION_DEBUG_LAST_TICKS = new HashMap<>();
     private static final Map<UUID, Integer> LIGHT_INVERSION_DARKNESS_CANDIDATE_STEPS = new HashMap<>();
@@ -184,10 +205,12 @@ public class HostilityInvertedMod implements ModInitializer {
     private static final Map<UUID, LightInversionMode> LIGHT_INVERSION_ACTIVE_MODES = new HashMap<>();
     private static final Map<UUID, Long> LIGHT_INVERSION_MODE_HOLD_UNTIL_TICKS = new HashMap<>();
     private static final Map<UUID, Long> SUNLIGHT_BURN_LAST_DAMAGE_TICKS = new HashMap<>();
+    private static final Map<UUID, PendingInvertedSleepWake> PENDING_INVERTED_SLEEP_WAKES = new HashMap<>();
 
     @Override
     public void onInitialize() {
         UseEntityCallback.EVENT.register(HostilityInvertedMod::onUseEntity);
+        UseBlockCallback.EVENT.register(HostilityInvertedMod::onUseBlock);
         ServerTickEvents.END_WORLD_TICK.register(HostilityInvertedMod::onWorldTick);
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> dispatcher.register(
             literal("hostilityinverted")
@@ -206,8 +229,9 @@ public class HostilityInvertedMod implements ModInitializer {
                             .executes(context -> executeDebugLightSnapshot(context.getSource(), EntityArgumentType.getPlayer(context, "player"))))))
         ));
         ServerLivingEntityEvents.ALLOW_DAMAGE.register(HostilityInvertedMod::allowLivingDamage);
+        ServerLivingEntityEvents.AFTER_DAMAGE.register(HostilityInvertedMod::afterLivingDamage);
         ServerEntityEvents.ENTITY_LOAD.register((entity, world) -> {
-            if (entity instanceof MobEntity mob && isOriginalHostileMob(mob)) {
+            if (entity instanceof MobEntity mob && isInvertedHostileMob(mob)) {
                 sanitizeLoadedHostileMob(mob);
             }
         });
@@ -216,6 +240,10 @@ public class HostilityInvertedMod implements ModInitializer {
     }
 
     private static ActionResult onUseEntity(PlayerEntity player, World world, Hand hand, Entity entity, net.minecraft.util.hit.EntityHitResult hitResult) {
+        if (hand != Hand.MAIN_HAND) {
+            return ActionResult.PASS;
+        }
+
         if (!(entity instanceof PillagerEntity) && !(entity instanceof WitchEntity)) {
             return ActionResult.PASS;
         }
@@ -248,6 +276,50 @@ public class HostilityInvertedMod implements ModInitializer {
 
         player.sendMessage(Text.literal("Bring Emeralds to trade. Use an Ominous Bottle to join the illagers."), true);
         return ActionResult.SUCCESS;
+    }
+
+    private static ActionResult onUseBlock(PlayerEntity player, World world, Hand hand, BlockHitResult hitResult) {
+        if (hand != Hand.MAIN_HAND) {
+            return ActionResult.PASS;
+        }
+
+        BlockState state = world.getBlockState(hitResult.getBlockPos());
+        if (!(state.getBlock() instanceof BedBlock)) {
+            return ActionResult.PASS;
+        }
+
+        if (world.isClient()) {
+            return ActionResult.SUCCESS;
+        }
+
+        if (!(world instanceof ServerWorld serverWorld) || serverWorld.getRegistryKey() != World.OVERWORLD) {
+            return ActionResult.PASS;
+        }
+
+        if (!isSurvivalPlayer(player)) {
+            return ActionResult.PASS;
+        }
+
+        long dayTime = Math.floorMod(serverWorld.getTimeOfDay(), 24000L);
+        if (dayTime >= LIGHT_INVERSION_NIGHT_VISION_TIME_ENTER_START) {
+            player.sendMessage(Text.literal("You can only sleep during the day."), true);
+            return ActionResult.CONSUME;
+        }
+
+        var sleepResult = player.trySleep(hitResult.getBlockPos());
+        if (sleepResult.left().isPresent()) {
+            Text failureMessage = sleepResult.left().get().message();
+            if (failureMessage != null) {
+                player.sendMessage(failureMessage, true);
+            }
+            return ActionResult.CONSUME;
+        }
+
+        PENDING_INVERTED_SLEEP_WAKES.put(
+            player.getUuid(),
+            new PendingInvertedSleepWake(serverWorld.getRegistryKey(), serverWorld.getTime() + INVERTED_SLEEP_ANIMATION_TICKS)
+        );
+        return ActionResult.CONSUME;
     }
 
     private static void completeBasicTrade(PlayerEntity player, Entity trader, ItemStack payment) {
@@ -357,7 +429,11 @@ public class HostilityInvertedMod implements ModInitializer {
     }
 
     private static void onWorldTick(ServerWorld world) {
+        processPendingInvertedSleepWakeups(world);
         applySunlightBurning(world);
+        if (world.getTime() % PASSIVE_DAY_SPAWN_BOOST_INTERVAL_TICKS == 0) {
+            runDaytimePassiveSpawnBoost(world);
+        }
         if (world.getTime() % PASSIVE_UPDATE_INTERVAL_TICKS == 0) {
             updateNearbyMobBehavior(world);
         }
@@ -367,6 +443,52 @@ public class HostilityInvertedMod implements ModInitializer {
         if (world.getTime() % LIGHT_INVERSION_UPDATE_INTERVAL_TICKS == 0) {
             applyLightInversion(world);
         }
+    }
+
+    private static void processPendingInvertedSleepWakeups(ServerWorld world) {
+        if (PENDING_INVERTED_SLEEP_WAKES.isEmpty()) {
+            return;
+        }
+
+        long tick = world.getTime();
+        List<UUID> completed = new ArrayList<>();
+        for (Map.Entry<UUID, PendingInvertedSleepWake> entry : PENDING_INVERTED_SLEEP_WAKES.entrySet()) {
+            PendingInvertedSleepWake pending = entry.getValue();
+            if (!pending.worldKey().equals(world.getRegistryKey())) {
+                continue;
+            }
+            if (tick < pending.wakeTick()) {
+                continue;
+            }
+
+            ServerPlayerEntity player = world.getServer().getPlayerManager().getPlayer(entry.getKey());
+            if (player == null || player.getEntityWorld() != world || !player.isAlive()) {
+                completed.add(entry.getKey());
+                continue;
+            }
+
+            if (player.isSleeping()) {
+                player.wakeUp(false, true);
+            }
+
+            setWorldToNextNight(world);
+            player.sendMessage(Text.literal("You slept through the day. Night has fallen."), true);
+            completed.add(entry.getKey());
+        }
+
+        for (UUID playerId : completed) {
+            PENDING_INVERTED_SLEEP_WAKES.remove(playerId);
+        }
+    }
+
+    private static void setWorldToNextNight(ServerWorld world) {
+        long dayTime = Math.floorMod(world.getTimeOfDay(), 24000L);
+        long worldTime = world.getTimeOfDay();
+        long nextNightTime = worldTime - dayTime + LIGHT_INVERSION_NIGHT_VISION_TIME_ENTER_START;
+        if (nextNightTime <= worldTime) {
+            nextNightTime += 24000L;
+        }
+        world.setTimeOfDay(nextNightTime);
     }
 
     private static void applySunlightBurning(ServerWorld world) {
@@ -387,7 +509,7 @@ public class HostilityInvertedMod implements ModInitializer {
             return;
         }
         ItemStack helmet = player.getEquippedStack(EquipmentSlot.HEAD);
-        if (!helmet.isEmpty()) {
+        if (isSunProtectiveHelmet(helmet)) {
             if (helmet.isDamageable()) {
                 helmet.setDamage(helmet.getDamage() + player.getRandom().nextInt(2));
                 if (helmet.getDamage() >= helmet.getMaxDamage()) {
@@ -401,6 +523,10 @@ public class HostilityInvertedMod implements ModInitializer {
 
         player.setOnFireFor(SUNLIGHT_BURN_SECONDS);
         player.addCommandTag(SUNLIGHT_BURN_TAG);
+    }
+
+    private static boolean isSunProtectiveHelmet(ItemStack helmet) {
+        return helmet.isOf(Items.DIAMOND_HELMET) || helmet.isOf(Items.NETHERITE_HELMET);
     }
 
     private static boolean isSunlightBurnExposure(ServerWorld world, PlayerEntity player, BlockPos eyePos) {
@@ -438,6 +564,83 @@ public class HostilityInvertedMod implements ModInitializer {
         }
     }
 
+    private static void runDaytimePassiveSpawnBoost(ServerWorld world) {
+        if (world.getRegistryKey() != World.OVERWORLD) {
+            return;
+        }
+
+        long dayTime = Math.floorMod(world.getTimeOfDay(), 24000L);
+        if (dayTime >= LIGHT_INVERSION_NIGHT_VISION_TIME_ENTER_START) {
+            return;
+        }
+
+        List<PlayerEntity> survivalPlayers = collectSurvivalPlayers(world);
+        if (survivalPlayers.isEmpty()) {
+            return;
+        }
+
+        for (PlayerEntity player : survivalPlayers) {
+            int nearbyConvertedPassives = world.getEntitiesByClass(
+                MobEntity.class,
+                player.getBoundingBox().expand(PASSIVE_DAY_SPAWN_MAX_DISTANCE),
+                mob -> !mob.isAiDisabled() && isConvertedPassive(mob)
+            ).size();
+            if (nearbyConvertedPassives >= PASSIVE_DAY_SPAWN_MAX_NEARBY) {
+                continue;
+            }
+
+            for (int attempt = 0; attempt < PASSIVE_DAY_SPAWN_ATTEMPTS_PER_PLAYER; attempt++) {
+                BlockPos spawnPos = findDaytimePassiveSpawnPos(world, player);
+                if (spawnPos == null) {
+                    continue;
+                }
+
+                if (trySpawnDaytimePassiveMob(world, spawnPos)) {
+                    break;
+                }
+            }
+        }
+    }
+
+    private static BlockPos findDaytimePassiveSpawnPos(ServerWorld world, PlayerEntity player) {
+        for (int i = 0; i < PASSIVE_DAY_SPAWN_POSITION_TRIES; i++) {
+            double angle = world.random.nextDouble() * (Math.PI * 2.0);
+            int distance = PASSIVE_DAY_SPAWN_MIN_DISTANCE
+                + world.random.nextInt(PASSIVE_DAY_SPAWN_MAX_DISTANCE - PASSIVE_DAY_SPAWN_MIN_DISTANCE + 1);
+            int x = MathHelper.floor(player.getX() + Math.cos(angle) * distance);
+            int z = MathHelper.floor(player.getZ() + Math.sin(angle) * distance);
+
+            BlockPos surface = world.getTopPosition(Heightmap.Type.MOTION_BLOCKING, new BlockPos(x, player.getBlockY(), z));
+            BlockPos below = surface.down();
+            if (!world.getWorldBorder().contains(surface)) {
+                continue;
+            }
+            if (!world.getBlockState(below).isIn(BlockTags.ANIMALS_SPAWNABLE_ON)) {
+                continue;
+            }
+            if (!world.getBlockState(surface).isAir() || !world.getBlockState(surface.up()).isAir()) {
+                continue;
+            }
+            return surface;
+        }
+        return null;
+    }
+
+    private static boolean trySpawnDaytimePassiveMob(ServerWorld world, BlockPos spawnPos) {
+        EntityType<?> type = DAYTIME_PASSIVE_BOOST_TYPES[world.random.nextInt(DAYTIME_PASSIVE_BOOST_TYPES.length)];
+        Entity spawned = type.create(world, SpawnReason.NATURAL);
+        if (!(spawned instanceof MobEntity mob)) {
+            return false;
+        }
+        if (isOriginalHostileMob(mob) || mob instanceof VillagerEntity || mob instanceof IronGolemEntity) {
+            mob.discard();
+            return false;
+        }
+
+        mob.refreshPositionAndAngles(spawnPos, world.random.nextFloat() * 360.0F, 0.0F);
+        return world.spawnEntity(mob);
+    }
+
     private static void updateNearbyMobBehavior(ServerWorld world) {
         List<PlayerEntity> survivalPlayers = collectSurvivalPlayers(world);
         if (survivalPlayers.isEmpty()) {
@@ -460,7 +663,7 @@ public class HostilityInvertedMod implements ModInitializer {
                 MobEntity.class,
                 nearby,
                 mob -> !mob.isAiDisabled()
-                    && isOriginalHostileMob(mob)
+                    && isInvertedHostileMob(mob)
                     && ((mob.getTarget() instanceof PlayerEntity target && isSurvivalPlayer(target))
                     || (mob.getAttacker() instanceof PlayerEntity attacker && isSurvivalPlayer(attacker)))
             ));
@@ -482,6 +685,23 @@ public class HostilityInvertedMod implements ModInitializer {
         return mob.getType().getSpawnGroup() == SpawnGroup.MONSTER || mob instanceof Monster;
     }
 
+    public static boolean isInvertedHostileMob(MobEntity mob) {
+        if (!isOriginalHostileMob(mob)) {
+            return false;
+        }
+        if (isProvokedHostileMob(mob)) {
+            return false;
+        }
+        EntityType<?> type = mob.getType();
+        return type != EntityType.WARDEN
+            && type != EntityType.WITHER
+            && type != EntityType.ENDER_DRAGON;
+    }
+
+    private static boolean isProvokedHostileMob(MobEntity mob) {
+        return mob.getCommandTags().contains(PROVOKED_HOSTILE_TAG);
+    }
+
     private static boolean isConvertedPassive(MobEntity mob) {
         return !isOriginalHostileMob(mob);
     }
@@ -496,9 +716,15 @@ public class HostilityInvertedMod implements ModInitializer {
         LivingEntity target = mob.getTarget();
         LivingEntity attacker = mob.getAttacker();
         boolean hasVillageDefenderTarget = target != null && isVillageDefender(target);
+        LivingEntity fallbackVillageDefenderTarget = hasVillageDefenderTarget ? null : findClosestVillageDefenderTarget(mob);
 
         if (mob instanceof CreeperEntity creeper && !hasVillageDefenderTarget) {
             creeper.setFuseSpeed(-1);
+        }
+
+        if (!hasVillageDefenderTarget && fallbackVillageDefenderTarget != null) {
+            mob.setTarget(fallbackVillageDefenderTarget);
+            hasVillageDefenderTarget = true;
         }
 
         if (!hasVillageDefenderTarget) {
@@ -534,6 +760,45 @@ public class HostilityInvertedMod implements ModInitializer {
         return !isHostileSource(source);
     }
 
+    private static void afterLivingDamage(
+        LivingEntity entity,
+        DamageSource source,
+        float baseDamageTaken,
+        float damageTaken,
+        boolean blocked
+    ) {
+        if (!(entity instanceof MobEntity mob) || damageTaken <= 0.0F) {
+            return;
+        }
+
+        PlayerEntity attacker = resolvePlayerAttacker(source);
+        if (attacker == null || !isInvertedHostileMob(mob)) {
+            return;
+        }
+
+        markHostileAsProvoked(mob, attacker);
+    }
+
+    private static PlayerEntity resolvePlayerAttacker(DamageSource source) {
+        if (source.getAttacker() instanceof PlayerEntity playerAttacker) {
+            return playerAttacker;
+        }
+        if (source.getSource() instanceof PlayerEntity playerSource) {
+            return playerSource;
+        }
+        return null;
+    }
+
+    private static void markHostileAsProvoked(MobEntity mob, PlayerEntity attacker) {
+        mob.addCommandTag(PROVOKED_HOSTILE_TAG);
+        mob.setTarget(attacker);
+        mob.setAttacker(attacker);
+        mob.setAttacking(true);
+        if (mob instanceof PathAwareEntity pathAwareEntity) {
+            pathAwareEntity.getNavigation().startMovingTo(attacker, 1.0);
+        }
+    }
+
     private static boolean isSunlightBurnFireDamage(PlayerEntity player, DamageSource source) {
         return player.getCommandTags().contains(SUNLIGHT_BURN_TAG) && source.isIn(DamageTypeTags.IS_FIRE);
     }
@@ -554,11 +819,27 @@ public class HostilityInvertedMod implements ModInitializer {
     }
 
     private static boolean isHostileSourceEntity(Entity entity) {
-        return entity instanceof MobEntity mob && isOriginalHostileMob(mob);
+        return entity instanceof MobEntity mob && isInvertedHostileMob(mob);
     }
 
     private static void forcePassiveMobAggression(ServerWorld world, MobEntity mob, PlayerEntity player) {
         if (!isSurvivalPlayer(player)) {
+            return;
+        }
+
+        if (mob instanceof VillagerEntity villager && shouldPreserveVillagerFear(world, villager)) {
+            if (villager.getTarget() instanceof PlayerEntity) {
+                villager.setTarget(null);
+            }
+            if (villager.getAttacker() instanceof PlayerEntity) {
+                villager.setAttacker(null);
+            }
+            if (villager instanceof PathAwareEntity villagerPathAwareEntity) {
+                villagerPathAwareEntity.getNavigation().stop();
+            }
+            villager.getBrain().forget(MemoryModuleType.ATTACK_TARGET);
+            villager.getBrain().forget(MemoryModuleType.ANGRY_AT);
+            villager.setAttacking(false);
             return;
         }
 
@@ -636,6 +917,51 @@ public class HostilityInvertedMod implements ModInitializer {
         return PASSIVE_CHASE_SPEED_MULTIPLIER;
     }
 
+    private static boolean shouldPreserveVillagerFear(ServerWorld world, VillagerEntity villager) {
+        return findClosestOriginalHostileForFear(world, villager) != null;
+    }
+
+    private static MobEntity findClosestOriginalHostileForFear(ServerWorld world, VillagerEntity villager) {
+        Box fearScan = villager.getBoundingBox().expand(VILLAGER_FEAR_SCAN_RANGE);
+        MobEntity closest = null;
+        double closestDistance = VILLAGER_FEAR_SCAN_RANGE * VILLAGER_FEAR_SCAN_RANGE;
+
+        for (MobEntity mob : world.getEntitiesByClass(
+            MobEntity.class,
+            fearScan,
+            candidate -> candidate != villager
+                && !candidate.isAiDisabled()
+                && candidate.isAlive()
+                && isOriginalHostileMob(candidate)
+        )) {
+            double distance = villager.squaredDistanceTo(mob);
+            if (distance <= closestDistance) {
+                closestDistance = distance;
+                closest = mob;
+            }
+        }
+
+        return closest;
+    }
+
+    public static LivingEntity findClosestVillageDefenderTarget(MobEntity mob) {
+        Box fearScan = mob.getBoundingBox().expand(VILLAGER_FEAR_SCAN_RANGE);
+        LivingEntity closest = null;
+        double closestDistance = VILLAGER_FEAR_SCAN_RANGE * VILLAGER_FEAR_SCAN_RANGE;
+        for (LivingEntity entity : mob.getEntityWorld().getEntitiesByClass(
+            LivingEntity.class,
+            fearScan,
+            candidate -> candidate != mob && candidate.isAlive() && isVillageDefender(candidate)
+        )) {
+            double distance = mob.squaredDistanceTo(entity);
+            if (distance <= closestDistance) {
+                closestDistance = distance;
+                closest = entity;
+            }
+        }
+        return closest;
+    }
+
     private static boolean isSurvivalPlayer(PlayerEntity player) {
         return !player.isCreative() && !player.isSpectator();
     }
@@ -678,7 +1004,7 @@ public class HostilityInvertedMod implements ModInitializer {
             nearbyRaiders.addAll(world.getEntitiesByClass(
                 MobEntity.class,
                 raidBox,
-                mob -> !mob.isAiDisabled() && isOriginalHostileMob(mob)
+                mob -> !mob.isAiDisabled() && isInvertedHostileMob(mob)
             ));
 
             Box defenderScanBox = player.getBoundingBox().expand(ALLY_DEFENDER_SCAN_RADIUS);
@@ -725,9 +1051,9 @@ public class HostilityInvertedMod implements ModInitializer {
             if (!isSurvivalPlayer(player)) {
                 clearTrackedPlayerState(player.getUuid());
                 player.removeCommandTag(LIGHT_INVERSION_BLINDNESS_TAG);
-                player.removeStatusEffect(StatusEffects.BLINDNESS);
-                player.removeStatusEffect(StatusEffects.DARKNESS);
-                player.removeStatusEffect(StatusEffects.NIGHT_VISION);
+                removeModManagedEffect(player, StatusEffects.BLINDNESS);
+                removeModManagedEffect(player, StatusEffects.DARKNESS);
+                removeModManagedEffect(player, StatusEffects.NIGHT_VISION);
                 continue;
             }
 
@@ -743,20 +1069,22 @@ public class HostilityInvertedMod implements ModInitializer {
         double currentStrength = LIGHT_INVERSION_STRENGTHS.getOrDefault(playerId, targetStrength);
         double nextStrength = moveTowards(currentStrength, targetStrength, LIGHT_INVERSION_STRENGTH_STEP);
         LIGHT_INVERSION_STRENGTHS.put(playerId, nextStrength);
-        boolean hasNightVisionEffect = player.getStatusEffect(StatusEffects.NIGHT_VISION) != null;
-        boolean hasBlindnessEffect = player.getStatusEffect(StatusEffects.BLINDNESS) != null;
+        StatusEffectInstance nightVisionEffect = player.getStatusEffect(StatusEffects.NIGHT_VISION);
+        StatusEffectInstance blindnessEffect = player.getStatusEffect(StatusEffects.BLINDNESS);
+        boolean hasManagedNightVisionEffect = isModManagedEffect(nightVisionEffect);
+        boolean hasManagedBlindnessEffect = isModManagedEffect(blindnessEffect);
         boolean blindnessTagActive = player.getCommandTags().contains(LIGHT_INVERSION_BLINDNESS_TAG);
         LightInversionMode currentMode = LIGHT_INVERSION_ACTIVE_MODES.getOrDefault(
             playerId,
-            inferLightInversionMode(blindnessTagActive || hasBlindnessEffect, hasNightVisionEffect)
+            inferLightInversionMode(blindnessTagActive || hasManagedBlindnessEffect, hasManagedNightVisionEffect)
         );
-        boolean blindnessModeActive = currentMode == LightInversionMode.BLINDNESS || blindnessTagActive || hasBlindnessEffect;
+        boolean blindnessModeActive = currentMode == LightInversionMode.BLINDNESS || blindnessTagActive || hasManagedBlindnessEffect;
         double blindnessThreshold = blindnessModeActive
             ? LIGHT_INVERSION_MILD_BLINDNESS_EXIT_STRENGTH
             : LIGHT_INVERSION_MILD_BLINDNESS_MIN_STRENGTH;
         boolean forceBlindness = isRealBrightness(targetStrength, blindnessModeActive);
         boolean forceBlindnessFromSunlightExposure = isSunlightBurnExposure(world, player, eyePos, localLightSample);
-        boolean nightVisionModeActive = currentMode == LightInversionMode.NIGHT_VISION || hasNightVisionEffect;
+        boolean nightVisionModeActive = currentMode == LightInversionMode.NIGHT_VISION || hasManagedNightVisionEffect;
         long dayTime = Math.floorMod(world.getTimeOfDay(), 24000L);
         boolean nightTimeVision = isNightTimeForNightVision(dayTime, nightVisionModeActive);
         boolean regionalDaylightBright = false;
@@ -838,21 +1166,21 @@ public class HostilityInvertedMod implements ModInitializer {
                 LIGHT_INVERSION_NIGHT_VISION_DURATION_TICKS,
                 LIGHT_INVERSION_NIGHT_VISION_REFRESH_THRESHOLD_TICKS
             );
-            player.removeStatusEffect(StatusEffects.BLINDNESS);
-            player.removeStatusEffect(StatusEffects.DARKNESS);
+            removeModManagedEffect(player, StatusEffects.BLINDNESS);
+            removeModManagedEffect(player, StatusEffects.DARKNESS);
             emitPeriodicLightDebug(world, player);
             return;
         }
 
         if (currentMode == LightInversionMode.BLINDNESS) {
             player.addCommandTag(LIGHT_INVERSION_BLINDNESS_TAG);
-            StatusEffectInstance blindnessEffect = player.getStatusEffect(StatusEffects.BLINDNESS);
+            StatusEffectInstance managedBlindnessEffect = hasManagedBlindnessEffect ? blindnessEffect : null;
             int blindnessAmplifier = nextStrength >= LIGHT_INVERSION_STRONG_BLINDNESS_MIN_STRENGTH
                 || targetStrength >= LIGHT_INVERSION_STRONG_BLINDNESS_MIN_STRENGTH
                 ? 1
                 : 0;
-            if (!blindnessDecision && blindnessEffect != null) {
-                blindnessAmplifier = blindnessEffect.getAmplifier();
+            if (!blindnessDecision && managedBlindnessEffect != null) {
+                blindnessAmplifier = managedBlindnessEffect.getAmplifier();
             }
             applyOrRefreshEffect(
                 player,
@@ -861,16 +1189,16 @@ public class HostilityInvertedMod implements ModInitializer {
                 LIGHT_INVERSION_BLINDNESS_DURATION_TICKS,
                 LIGHT_INVERSION_BLINDNESS_REFRESH_THRESHOLD_TICKS
             );
-            player.removeStatusEffect(StatusEffects.DARKNESS);
-            player.removeStatusEffect(StatusEffects.NIGHT_VISION);
+            removeModManagedEffect(player, StatusEffects.DARKNESS);
+            removeModManagedEffect(player, StatusEffects.NIGHT_VISION);
             emitPeriodicLightDebug(world, player);
             return;
         }
 
         player.removeCommandTag(LIGHT_INVERSION_BLINDNESS_TAG);
-        player.removeStatusEffect(StatusEffects.NIGHT_VISION);
-        player.removeStatusEffect(StatusEffects.BLINDNESS);
-        player.removeStatusEffect(StatusEffects.DARKNESS);
+        removeModManagedEffect(player, StatusEffects.NIGHT_VISION);
+        removeModManagedEffect(player, StatusEffects.BLINDNESS);
+        removeModManagedEffect(player, StatusEffects.DARKNESS);
         emitPeriodicLightDebug(world, player);
     }
 
@@ -982,10 +1310,10 @@ public class HostilityInvertedMod implements ModInitializer {
         LocalLightSample localLightSample = sampleLocalCombinedLight(world, eyePos);
         StatusEffectInstance nightVisionEffect = player.getStatusEffect(StatusEffects.NIGHT_VISION);
         StatusEffectInstance blindnessEffect = player.getStatusEffect(StatusEffects.BLINDNESS);
-        boolean hasNightVisionEffect = nightVisionEffect != null;
-        int nightVisionDuration = nightVisionEffect != null ? nightVisionEffect.getDuration() : 0;
-        boolean hasBlindnessEffect = blindnessEffect != null;
-        int blindnessDuration = blindnessEffect != null ? blindnessEffect.getDuration() : 0;
+        boolean hasNightVisionEffect = isModManagedEffect(nightVisionEffect);
+        int nightVisionDuration = hasNightVisionEffect ? nightVisionEffect.getDuration() : 0;
+        boolean hasBlindnessEffect = isModManagedEffect(blindnessEffect);
+        int blindnessDuration = hasBlindnessEffect ? blindnessEffect.getDuration() : 0;
         boolean blindnessTagActive = player.getCommandTags().contains(LIGHT_INVERSION_BLINDNESS_TAG);
         LightInversionMode activeMode = LIGHT_INVERSION_ACTIVE_MODES.getOrDefault(
             player.getUuid(),
@@ -1480,6 +1808,24 @@ public class HostilityInvertedMod implements ModInitializer {
         return current + Math.copySign(Math.min(adaptiveStep, delta), target - current);
     }
 
+    private static boolean isModManagedEffect(StatusEffectInstance effect) {
+        return effect != null
+            && effect.isAmbient()
+            && !effect.shouldShowParticles()
+            && !effect.shouldShowIcon();
+    }
+
+    private static void removeModManagedEffect(
+        PlayerEntity player,
+        RegistryEntry<net.minecraft.entity.effect.StatusEffect> effect
+    ) {
+        StatusEffectInstance existing = player.getStatusEffect(effect);
+        if (!isModManagedEffect(existing)) {
+            return;
+        }
+        player.removeStatusEffect(effect);
+    }
+
     private static void applyOrRefreshEffect(PlayerEntity player, RegistryEntry<net.minecraft.entity.effect.StatusEffect> effect, int amplifier, int durationTicks, int refreshThresholdTicks) {
         StatusEffectInstance existing = player.getStatusEffect(effect);
         if (existing != null
@@ -1506,6 +1852,7 @@ public class HostilityInvertedMod implements ModInitializer {
         LIGHT_INVERSION_ACTIVE_MODES.remove(playerId);
         LIGHT_INVERSION_MODE_HOLD_UNTIL_TICKS.remove(playerId);
         SUNLIGHT_BURN_LAST_DAMAGE_TICKS.remove(playerId);
+        PENDING_INVERTED_SLEEP_WAKES.remove(playerId);
     }
 
     private static void clearRuntimeCaches() {
@@ -1516,6 +1863,7 @@ public class HostilityInvertedMod implements ModInitializer {
         LIGHT_INVERSION_ACTIVE_MODES.clear();
         LIGHT_INVERSION_MODE_HOLD_UNTIL_TICKS.clear();
         SUNLIGHT_BURN_LAST_DAMAGE_TICKS.clear();
+        PENDING_INVERTED_SLEEP_WAKES.clear();
     }
 
     private static String fmt(double value) {
@@ -1610,6 +1958,9 @@ public class HostilityInvertedMod implements ModInitializer {
     }
 
     private record SurfaceDepthSample(double averageDepth, double deepFraction) {
+    }
+
+    private record PendingInvertedSleepWake(net.minecraft.registry.RegistryKey<World> worldKey, long wakeTick) {
     }
 
     private enum LightInversionMode {

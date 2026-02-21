@@ -18,12 +18,14 @@ import org.bukkit.entity.IronGolem;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Mob;
 import org.bukkit.entity.Monster;
+import org.bukkit.entity.EnderDragon;
 import org.bukkit.entity.Pillager;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Projectile;
 import org.bukkit.entity.SpawnCategory;
 import org.bukkit.entity.Villager;
 import org.bukkit.entity.Warden;
+import org.bukkit.entity.Wither;
 import org.bukkit.entity.Witch;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
@@ -32,9 +34,12 @@ import org.bukkit.command.TabExecutor;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.block.Action;
+import org.bukkit.event.entity.CreatureSpawnEvent;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityTargetLivingEntityEvent;
+import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.EntityEquipment;
@@ -63,9 +68,17 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
     private static final String ILLAGER_ALLY_TAG = "hostility_inverted_ally";
     private static final String LIGHT_INVERSION_DEBUG_TAG = "hostility_inverted_light_debug";
     private static final String SUNLIGHT_BURN_TAG = "hostility_inverted_sun_burning";
+    private static final String PROVOKED_HOSTILE_TAG = "hostility_inverted_provoked_hostile";
 
     private static final int PASSIVE_UPDATE_INTERVAL_TICKS = 2;
     private static final int RAID_UPDATE_INTERVAL_TICKS = 10;
+    private static final int PASSIVE_DAY_SPAWN_BOOST_INTERVAL_TICKS = 20;
+    private static final int PASSIVE_DAY_SPAWN_ATTEMPTS_PER_PLAYER = 2;
+    private static final int PASSIVE_DAY_SPAWN_MIN_DISTANCE = 24;
+    private static final int PASSIVE_DAY_SPAWN_MAX_DISTANCE = 48;
+    private static final int PASSIVE_DAY_SPAWN_POSITION_TRIES = 8;
+    private static final int PASSIVE_DAY_SPAWN_MAX_NEARBY = 28;
+    private static final int INVERTED_SLEEP_ANIMATION_TICKS = 30;
     private static final int PASSIVE_ATTACK_INTERVAL_TICKS = 20;
     private static final int SUNLIGHT_BURN_DURATION_TICKS = 8 * 20;
     private static final double SUNLIGHT_BURN_DAMAGE_MULTIPLIER = 0.75;
@@ -159,6 +172,7 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
     private static final double PASSIVE_AGGRO_RANGE = 20.0;
     private static final double PASSIVE_AGGRO_RANGE_SQUARED = PASSIVE_AGGRO_RANGE * PASSIVE_AGGRO_RANGE;
     private static final double PASSIVE_ATTACK_RANGE_SQUARED = 4.0;
+    private static final double VILLAGER_FEAR_SCAN_RANGE = 24.0;
 
     private static final double ALLY_RAID_RADIUS = 32.0;
     private static final double ALLY_RAID_RADIUS_SQUARED = ALLY_RAID_RADIUS * ALLY_RAID_RADIUS;
@@ -174,6 +188,13 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
         Material.FERMENTED_SPIDER_EYE,
         Material.SUGAR
     };
+    private static final org.bukkit.entity.EntityType[] DAYTIME_PASSIVE_BOOST_TYPES = new org.bukkit.entity.EntityType[] {
+        org.bukkit.entity.EntityType.SHEEP,
+        org.bukkit.entity.EntityType.COW,
+        org.bukkit.entity.EntityType.PIG,
+        org.bukkit.entity.EntityType.CHICKEN,
+        org.bukkit.entity.EntityType.RABBIT
+    };
 
     private @Nullable BukkitTask mainLoopTask;
     private volatile long lastHeartbeatTick = -1L;
@@ -184,6 +205,7 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
     private final Map<UUID, Integer> brightnessCandidateSteps = new HashMap<>();
     private final Map<UUID, LightInversionMode> lightInversionActiveModes = new HashMap<>();
     private final Map<UUID, Long> lightInversionModeHoldUntilTicks = new HashMap<>();
+    private final Map<UUID, Long> pendingInvertedSleepWakeTicks = new HashMap<>();
 
     @Override
     public void onEnable() {
@@ -201,11 +223,15 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
             long tick = Bukkit.getCurrentTick();
             lastHeartbeatTick = tick;
             lastHeartbeatTimeMs = System.currentTimeMillis();
+            processPendingInvertedSleepWakeups(tick);
 
             for (World world : Bukkit.getWorlds()) {
                 applySunlightBurning(world);
                 if (tick % LIGHT_INVERSION_UPDATE_INTERVAL_TICKS == 0) {
                     applyLightInversion(world);
+                }
+                if (tick % PASSIVE_DAY_SPAWN_BOOST_INTERVAL_TICKS == 0) {
+                    runDaytimePassiveSpawnBoost(world);
                 }
                 if (tick % PASSIVE_UPDATE_INTERVAL_TICKS == 0) {
                     updateNearbyMobBehavior(world, tick);
@@ -348,7 +374,7 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
                 continue;
             }
 
-            if (isOriginalHostileMob(mob)) {
+            if (isInvertedHostileMob(mob)) {
                 nearbyHostile++;
             } else {
                 nearbyPassive++;
@@ -481,6 +507,47 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
     }
 
     @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
+    public void onPlayerInteractBed(PlayerInteractEvent event) {
+        if (event.getHand() != EquipmentSlot.HAND) {
+            return;
+        }
+        if (event.getAction() != Action.RIGHT_CLICK_BLOCK) {
+            return;
+        }
+
+        Block clicked = event.getClickedBlock();
+        if (clicked == null || !Tag.BEDS.isTagged(clicked.getType())) {
+            return;
+        }
+
+        Player player = event.getPlayer();
+        if (!isSurvivalPlayer(player)) {
+            return;
+        }
+
+        World world = clicked.getWorld();
+        if (world.getEnvironment() != World.Environment.NORMAL) {
+            return;
+        }
+
+        long dayTime = Math.floorMod(world.getTime(), 24000L);
+        if (dayTime >= LIGHT_INVERSION_NIGHT_VISION_TIME_ENTER_START) {
+            event.setCancelled(true);
+            player.sendMessage("You can only sleep during the day.");
+            return;
+        }
+
+        event.setCancelled(true);
+        boolean startedSleeping = player.sleep(clicked.getLocation(), true);
+        if (!startedSleeping) {
+            player.sendMessage("You cannot sleep right now.");
+            return;
+        }
+
+        pendingInvertedSleepWakeTicks.put(player.getUniqueId(), (long) Bukkit.getCurrentTick() + INVERTED_SLEEP_ANIMATION_TICKS);
+    }
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
     public void onEntityTargetLivingEntity(EntityTargetLivingEntityEvent event) {
         if (!(event.getEntity() instanceof Mob mob)) {
             return;
@@ -491,9 +558,14 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
             return;
         }
 
-        if (isOriginalHostileMob(mob) && isSurvivalPlayer(player)) {
+        if (isInvertedHostileMob(mob) && isSurvivalPlayer(player)) {
             event.setCancelled(true);
-            pacifyHostileMob(mob);
+            LivingEntity villageDefenderTarget = findClosestVillageDefenderTarget(mob);
+            if (villageDefenderTarget != null) {
+                mob.setTarget(villageDefenderTarget);
+            } else {
+                pacifyHostileMob(mob);
+            }
         }
     }
 
@@ -504,9 +576,23 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
         }
 
         Mob hostileSource = resolveMobDamager(event.getDamager());
-        if (hostileSource != null && isOriginalHostileMob(hostileSource)) {
+        if (hostileSource != null && isInvertedHostileMob(hostileSource)) {
             event.setCancelled(true);
         }
+    }
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.MONITOR)
+    public void onEntityDamagedByPlayerPost(EntityDamageByEntityEvent event) {
+        if (!(event.getEntity() instanceof Mob victimMob) || !isInvertedHostileMob(victimMob)) {
+            return;
+        }
+
+        Player playerDamager = resolvePlayerDamager(event.getDamager());
+        if (playerDamager == null) {
+            return;
+        }
+
+        markHostileAsProvoked(victimMob, playerDamager);
     }
 
     @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
@@ -596,6 +682,89 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
         player.getInventory().addItem(itemStack).values().forEach(leftover -> player.getWorld().dropItemNaturally(player.getLocation(), leftover));
     }
 
+    private void runDaytimePassiveSpawnBoost(World world) {
+        if (world.getEnvironment() != World.Environment.NORMAL) {
+            return;
+        }
+
+        long dayTime = Math.floorMod(world.getTime(), 24000L);
+        if (dayTime >= LIGHT_INVERSION_NIGHT_VISION_TIME_ENTER_START) {
+            return;
+        }
+
+        List<Player> survivalPlayers = collectSurvivalPlayers(world);
+        if (survivalPlayers.isEmpty()) {
+            return;
+        }
+
+        for (Player player : survivalPlayers) {
+            int nearbyConvertedPassives = 0;
+            for (Entity entity : player.getNearbyEntities(
+                PASSIVE_DAY_SPAWN_MAX_DISTANCE,
+                PASSIVE_DAY_SPAWN_MAX_DISTANCE,
+                PASSIVE_DAY_SPAWN_MAX_DISTANCE
+            )) {
+                if (entity instanceof Mob mob && mob.isValid() && !mob.isDead() && !isOriginalHostileMob(mob)) {
+                    nearbyConvertedPassives++;
+                }
+            }
+            if (nearbyConvertedPassives >= PASSIVE_DAY_SPAWN_MAX_NEARBY) {
+                continue;
+            }
+
+            for (int attempt = 0; attempt < PASSIVE_DAY_SPAWN_ATTEMPTS_PER_PLAYER; attempt++) {
+                Location spawnLocation = findDaytimePassiveSpawnLocation(world, player);
+                if (spawnLocation == null) {
+                    continue;
+                }
+                if (trySpawnDaytimePassiveMob(world, spawnLocation)) {
+                    break;
+                }
+            }
+        }
+    }
+
+    private @Nullable Location findDaytimePassiveSpawnLocation(World world, Player player) {
+        for (int i = 0; i < PASSIVE_DAY_SPAWN_POSITION_TRIES; i++) {
+            double angle = ThreadLocalRandom.current().nextDouble() * (Math.PI * 2.0);
+            int distance = PASSIVE_DAY_SPAWN_MIN_DISTANCE
+                + ThreadLocalRandom.current().nextInt(PASSIVE_DAY_SPAWN_MAX_DISTANCE - PASSIVE_DAY_SPAWN_MIN_DISTANCE + 1);
+            int x = (int) Math.floor(player.getLocation().getX() + Math.cos(angle) * distance);
+            int z = (int) Math.floor(player.getLocation().getZ() + Math.sin(angle) * distance);
+            int y = world.getHighestBlockYAt(x, z, HeightMap.MOTION_BLOCKING);
+
+            Block spawnBlock = world.getBlockAt(x, y, z);
+            Block below = spawnBlock.getRelative(0, -1, 0);
+            if (!world.getWorldBorder().isInside(spawnBlock.getLocation())) {
+                continue;
+            }
+            if (!Tag.ANIMALS_SPAWNABLE_ON.isTagged(below.getType())) {
+                continue;
+            }
+            if (!spawnBlock.isPassable() || !spawnBlock.getRelative(0, 1, 0).isPassable()) {
+                continue;
+            }
+            return spawnBlock.getLocation().add(0.5, 0.0, 0.5);
+        }
+        return null;
+    }
+
+    private boolean trySpawnDaytimePassiveMob(World world, Location spawnLocation) {
+        org.bukkit.entity.EntityType type = DAYTIME_PASSIVE_BOOST_TYPES[
+            ThreadLocalRandom.current().nextInt(DAYTIME_PASSIVE_BOOST_TYPES.length)
+        ];
+        Entity entity = world.spawnEntity(spawnLocation, type, CreatureSpawnEvent.SpawnReason.NATURAL);
+        if (!(entity instanceof Mob mob)) {
+            entity.remove();
+            return false;
+        }
+        if (isOriginalHostileMob(mob) || mob instanceof Villager || mob instanceof IronGolem) {
+            mob.remove();
+            return false;
+        }
+        return true;
+    }
+
     private void updateNearbyMobBehavior(World world, long tick) {
         List<Player> survivalPlayers = collectSurvivalPlayers(world);
         if (survivalPlayers.isEmpty()) {
@@ -611,7 +780,7 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
                     continue;
                 }
 
-                if (isOriginalHostileMob(mob)) {
+                if (isInvertedHostileMob(mob)) {
                     if (mob.getTarget() instanceof Player target && isSurvivalPlayer(target)) {
                         hostileMobsAggroedToPlayers.add(mob);
                     }
@@ -636,6 +805,12 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
     private void pacifyHostileMob(Mob mob) {
         LivingEntity target = mob.getTarget();
         boolean hasVillageDefenderTarget = target != null && isVillageDefender(target);
+        LivingEntity fallbackVillageDefenderTarget = hasVillageDefenderTarget ? null : findClosestVillageDefenderTarget(mob);
+
+        if (!hasVillageDefenderTarget && fallbackVillageDefenderTarget != null) {
+            mob.setTarget(fallbackVillageDefenderTarget);
+            hasVillageDefenderTarget = true;
+        }
 
         if (!hasVillageDefenderTarget) {
             mob.setTarget(null);
@@ -648,6 +823,14 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
 
     private void forcePassiveMobAggression(Mob mob, Player player, long tick) {
         if (!isSurvivalPlayer(player)) {
+            return;
+        }
+
+        if (mob instanceof Villager villager && shouldPreserveVillagerFear(villager)) {
+            if (villager.getTarget() instanceof Player) {
+                villager.setTarget(null);
+            }
+            villager.setAware(true);
             return;
         }
 
@@ -711,6 +894,42 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
             case AXOLOTL -> 0.9;
             default -> 1.0;
         };
+    }
+
+    private boolean shouldPreserveVillagerFear(Villager villager) {
+        for (Entity entity : villager.getNearbyEntities(
+            VILLAGER_FEAR_SCAN_RANGE,
+            VILLAGER_FEAR_SCAN_RANGE,
+            VILLAGER_FEAR_SCAN_RANGE
+        )) {
+            if (entity instanceof Mob mob && mob.isValid() && !mob.isDead() && isOriginalHostileMob(mob)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private @Nullable LivingEntity findClosestVillageDefenderTarget(Mob mob) {
+        LivingEntity closest = null;
+        double closestDistance = VILLAGER_FEAR_SCAN_RANGE * VILLAGER_FEAR_SCAN_RANGE;
+
+        for (Entity entity : mob.getNearbyEntities(
+            VILLAGER_FEAR_SCAN_RANGE,
+            VILLAGER_FEAR_SCAN_RANGE,
+            VILLAGER_FEAR_SCAN_RANGE
+        )) {
+            if (!(entity instanceof LivingEntity living) || !isVillageDefender(living) || living.isDead()) {
+                continue;
+            }
+
+            double distance = mob.getLocation().distanceSquared(living.getLocation());
+            if (distance <= closestDistance) {
+                closestDistance = distance;
+                closest = living;
+            }
+        }
+
+        return closest;
     }
 
     private void safeSwingMainHand(Mob mob) {
@@ -780,7 +999,7 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
 
         EntityEquipment equipment = player.getEquipment();
         ItemStack helmet = equipment != null ? equipment.getHelmet() : null;
-        if (helmet != null && helmet.getType() != Material.AIR) {
+        if (helmet != null && helmet.getType() != Material.AIR && isSunProtectiveHelmet(helmet)) {
             if (helmet.getType().getMaxDurability() > 0 && helmet.getItemMeta() instanceof Damageable damageable) {
                 int damage = damageable.getDamage() + ThreadLocalRandom.current().nextInt(2);
                 if (damage >= helmet.getType().getMaxDurability()) {
@@ -797,6 +1016,11 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
 
         player.setFireTicks(Math.max(player.getFireTicks(), SUNLIGHT_BURN_DURATION_TICKS));
         player.addScoreboardTag(SUNLIGHT_BURN_TAG);
+    }
+
+    private boolean isSunProtectiveHelmet(ItemStack helmet) {
+        Material type = helmet.getType();
+        return type == Material.DIAMOND_HELMET || type == Material.NETHERITE_HELMET;
     }
 
     private boolean isSunlightBurnExposure(
@@ -844,7 +1068,7 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
             }
 
             for (Entity entity : player.getNearbyEntities(ALLY_RAID_RADIUS, ALLY_RAID_RADIUS, ALLY_RAID_RADIUS)) {
-                if (entity instanceof Mob mob && mob.isValid() && !mob.isDead() && mob.isAware() && isOriginalHostileMob(mob)) {
+                if (entity instanceof Mob mob && mob.isValid() && !mob.isDead() && mob.isAware() && isInvertedHostileMob(mob)) {
                     nearbyRaiders.add(mob);
                 }
             }
@@ -895,6 +1119,20 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
         return mob instanceof Monster || mob.getSpawnCategory() == SpawnCategory.MONSTER;
     }
 
+    private boolean isInvertedHostileMob(Mob mob) {
+        if (!isOriginalHostileMob(mob)) {
+            return false;
+        }
+        if (isProvokedHostileMob(mob)) {
+            return false;
+        }
+        return !(mob instanceof Warden) && !(mob instanceof Wither) && !(mob instanceof EnderDragon);
+    }
+
+    private boolean isProvokedHostileMob(Mob mob) {
+        return mob.getScoreboardTags().contains(PROVOKED_HOSTILE_TAG);
+    }
+
     private @Nullable Mob resolveMobDamager(Entity damager) {
         if (damager instanceof Mob mob) {
             return mob;
@@ -918,14 +1156,35 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
         return null;
     }
 
+    private @Nullable Player resolvePlayerDamager(Entity damager) {
+        if (damager instanceof Player player) {
+            return player;
+        }
+
+        if (damager instanceof Projectile projectile) {
+            ProjectileSource shooter = projectile.getShooter();
+            if (shooter instanceof Player player) {
+                return player;
+            }
+        }
+
+        return null;
+    }
+
+    private void markHostileAsProvoked(Mob mob, Player attacker) {
+        mob.addScoreboardTag(PROVOKED_HOSTILE_TAG);
+        mob.setAware(true);
+        mob.setTarget(attacker);
+    }
+
     private void applyLightInversion(World world) {
         for (Player player : world.getPlayers()) {
             UUID playerId = player.getUniqueId();
             if (!isSurvivalPlayer(player)) {
                 clearTrackedPlayerState(playerId);
-                player.removePotionEffect(PotionEffectType.BLINDNESS);
-                player.removePotionEffect(PotionEffectType.DARKNESS);
-                player.removePotionEffect(PotionEffectType.NIGHT_VISION);
+                removeModManagedPotionEffect(player, PotionEffectType.BLINDNESS);
+                removeModManagedPotionEffect(player, PotionEffectType.DARKNESS);
+                removeModManagedPotionEffect(player, PotionEffectType.NIGHT_VISION);
                 continue;
             }
 
@@ -934,18 +1193,20 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
             double currentStrength = lightInversionStrengths.getOrDefault(playerId, targetStrength);
             double nextStrength = moveTowards(currentStrength, targetStrength, LIGHT_INVERSION_STRENGTH_STEP);
             lightInversionStrengths.put(playerId, nextStrength);
-            boolean hasBlindnessEffect = player.hasPotionEffect(PotionEffectType.BLINDNESS);
-            boolean hasNightVisionEffect = player.hasPotionEffect(PotionEffectType.NIGHT_VISION);
+            PotionEffect blindnessEffect = player.getPotionEffect(PotionEffectType.BLINDNESS);
+            PotionEffect nightVisionEffect = player.getPotionEffect(PotionEffectType.NIGHT_VISION);
+            boolean hasManagedBlindnessEffect = isModManagedPotionEffect(blindnessEffect);
+            boolean hasManagedNightVisionEffect = isModManagedPotionEffect(nightVisionEffect);
             LightInversionMode currentMode = lightInversionActiveModes.getOrDefault(
                 playerId,
-                inferLightInversionMode(hasBlindnessEffect, hasNightVisionEffect)
+                inferLightInversionMode(hasManagedBlindnessEffect, hasManagedNightVisionEffect)
             );
-            boolean blindnessModeActive = currentMode == LightInversionMode.BLINDNESS || hasBlindnessEffect;
+            boolean blindnessModeActive = currentMode == LightInversionMode.BLINDNESS || hasManagedBlindnessEffect;
             double blindnessThreshold = blindnessModeActive
                 ? LIGHT_INVERSION_MILD_BLINDNESS_EXIT_STRENGTH
                 : LIGHT_INVERSION_MILD_BLINDNESS_MIN_STRENGTH;
             boolean forceBlindness = isRealBrightness(targetStrength, blindnessModeActive);
-            boolean nightVisionModeActive = currentMode == LightInversionMode.NIGHT_VISION || hasNightVisionEffect;
+            boolean nightVisionModeActive = currentMode == LightInversionMode.NIGHT_VISION || hasManagedNightVisionEffect;
             long dayTime = Math.floorMod(world.getTime(), 24000L);
             boolean nightTimeVision = isNightTimeForNightVision(dayTime, nightVisionModeActive);
             Location eye = player.getEyeLocation();
@@ -1035,20 +1296,20 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
                     LIGHT_INVERSION_NIGHT_VISION_DURATION_TICKS,
                     LIGHT_INVERSION_NIGHT_VISION_REFRESH_THRESHOLD_TICKS
                 );
-                player.removePotionEffect(PotionEffectType.BLINDNESS);
-                player.removePotionEffect(PotionEffectType.DARKNESS);
+                removeModManagedPotionEffect(player, PotionEffectType.BLINDNESS);
+                removeModManagedPotionEffect(player, PotionEffectType.DARKNESS);
                 emitPeriodicLightDebug(player);
                 continue;
             }
 
             if (currentMode == LightInversionMode.BLINDNESS) {
-                PotionEffect blindnessEffect = player.getPotionEffect(PotionEffectType.BLINDNESS);
+                PotionEffect managedBlindnessEffect = hasManagedBlindnessEffect ? blindnessEffect : null;
                 int blindnessAmplifier = nextStrength >= LIGHT_INVERSION_STRONG_BLINDNESS_MIN_STRENGTH
                     || targetStrength >= LIGHT_INVERSION_STRONG_BLINDNESS_MIN_STRENGTH
                     ? 1
                     : 0;
-                if (!blindnessDecision && blindnessEffect != null) {
-                    blindnessAmplifier = blindnessEffect.getAmplifier();
+                if (!blindnessDecision && managedBlindnessEffect != null) {
+                    blindnessAmplifier = managedBlindnessEffect.getAmplifier();
                 }
                 applyOrRefreshPotionEffect(
                     player,
@@ -1057,15 +1318,15 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
                     LIGHT_INVERSION_BLINDNESS_DURATION_TICKS,
                     LIGHT_INVERSION_BLINDNESS_REFRESH_THRESHOLD_TICKS
                 );
-                player.removePotionEffect(PotionEffectType.DARKNESS);
-                player.removePotionEffect(PotionEffectType.NIGHT_VISION);
+                removeModManagedPotionEffect(player, PotionEffectType.DARKNESS);
+                removeModManagedPotionEffect(player, PotionEffectType.NIGHT_VISION);
                 emitPeriodicLightDebug(player);
                 continue;
             }
 
-            player.removePotionEffect(PotionEffectType.NIGHT_VISION);
-            player.removePotionEffect(PotionEffectType.BLINDNESS);
-            player.removePotionEffect(PotionEffectType.DARKNESS);
+            removeModManagedPotionEffect(player, PotionEffectType.NIGHT_VISION);
+            removeModManagedPotionEffect(player, PotionEffectType.BLINDNESS);
+            removeModManagedPotionEffect(player, PotionEffectType.DARKNESS);
             emitPeriodicLightDebug(player);
         }
     }
@@ -1077,6 +1338,7 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
         brightnessCandidateSteps.remove(playerId);
         lightInversionActiveModes.remove(playerId);
         lightInversionModeHoldUntilTicks.remove(playerId);
+        pendingInvertedSleepWakeTicks.remove(playerId);
     }
 
     private void clearRuntimeCaches() {
@@ -1086,6 +1348,51 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
         brightnessCandidateSteps.clear();
         lightInversionActiveModes.clear();
         lightInversionModeHoldUntilTicks.clear();
+        pendingInvertedSleepWakeTicks.clear();
+    }
+
+    private void processPendingInvertedSleepWakeups(long tick) {
+        if (pendingInvertedSleepWakeTicks.isEmpty()) {
+            return;
+        }
+
+        List<UUID> completed = new ArrayList<>();
+        for (Map.Entry<UUID, Long> entry : pendingInvertedSleepWakeTicks.entrySet()) {
+            if (tick < entry.getValue()) {
+                continue;
+            }
+
+            Player player = Bukkit.getPlayer(entry.getKey());
+            if (player == null || !player.isOnline() || player.isDead()) {
+                completed.add(entry.getKey());
+                continue;
+            }
+
+            if (player.isSleeping()) {
+                player.wakeup(true);
+            }
+
+            World world = player.getWorld();
+            if (world.getEnvironment() == World.Environment.NORMAL) {
+                setWorldToNextNight(world);
+                player.sendMessage("You slept through the day. Night has fallen.");
+            }
+            completed.add(entry.getKey());
+        }
+
+        for (UUID playerId : completed) {
+            pendingInvertedSleepWakeTicks.remove(playerId);
+        }
+    }
+
+    private void setWorldToNextNight(World world) {
+        long dayTime = Math.floorMod(world.getTime(), 24000L);
+        long worldTime = world.getFullTime();
+        long nextNightTime = worldTime - dayTime + LIGHT_INVERSION_NIGHT_VISION_TIME_ENTER_START;
+        if (nextNightTime <= worldTime) {
+            nextNightTime += 24000L;
+        }
+        world.setFullTime(nextNightTime);
     }
 
     private void clearWardenDarkness(World world) {
@@ -1099,7 +1406,7 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
 
             boolean nearbyWarden = false;
             for (Entity entity : player.getNearbyEntities(PASSIVE_AGGRO_RANGE, PASSIVE_AGGRO_RANGE, PASSIVE_AGGRO_RANGE)) {
-                if (entity instanceof Warden) {
+                if (entity instanceof Warden warden && isInvertedHostileMob(warden)) {
                     nearbyWarden = true;
                     break;
                 }
@@ -1246,10 +1553,10 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
         LocalLightSample localLightSample = getLocalLightSample(player);
         PotionEffect nightVisionEffect = player.getPotionEffect(PotionEffectType.NIGHT_VISION);
         PotionEffect blindnessEffect = player.getPotionEffect(PotionEffectType.BLINDNESS);
-        boolean hasNightVisionEffect = nightVisionEffect != null;
-        int nightVisionDuration = nightVisionEffect != null ? nightVisionEffect.getDuration() : 0;
-        boolean hasBlindnessEffect = blindnessEffect != null;
-        int blindnessDuration = blindnessEffect != null ? blindnessEffect.getDuration() : 0;
+        boolean hasNightVisionEffect = isModManagedPotionEffect(nightVisionEffect);
+        int nightVisionDuration = hasNightVisionEffect ? nightVisionEffect.getDuration() : 0;
+        boolean hasBlindnessEffect = isModManagedPotionEffect(blindnessEffect);
+        int blindnessDuration = hasBlindnessEffect ? blindnessEffect.getDuration() : 0;
         LightInversionMode activeMode = lightInversionActiveModes.getOrDefault(
             player.getUniqueId(),
             inferLightInversionMode(hasBlindnessEffect, hasNightVisionEffect)
@@ -1847,12 +2154,35 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
         return current + Math.copySign(Math.min(adaptiveStep, delta), target - current);
     }
 
+    private boolean isModManagedPotionEffect(PotionEffect effect) {
+        return effect != null
+            && effect.isAmbient()
+            && !effect.hasParticles()
+            && !effect.hasIcon();
+    }
+
+    private void removeModManagedPotionEffect(Player player, PotionEffectType type) {
+        PotionEffect existing = player.getPotionEffect(type);
+        if (!isModManagedPotionEffect(existing)) {
+            return;
+        }
+        player.removePotionEffect(type);
+    }
+
     private void applyOrRefreshPotionEffect(Player player, PotionEffectType type, int amplifier, int durationTicks, int refreshThresholdTicks) {
         PotionEffect existing = player.getPotionEffect(type);
         if (existing != null
             && existing.getAmplifier() == amplifier
             && existing.getDuration() > refreshThresholdTicks) {
             return;
+        }
+
+        if (existing != null && !isModManagedPotionEffect(existing)) {
+            return;
+        }
+
+        if (existing != null) {
+            player.removePotionEffect(type);
         }
 
         player.addPotionEffect(new PotionEffect(
@@ -1862,7 +2192,7 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
             true,
             false,
             false
-        ), true);
+        ));
     }
 
     private static double clamp(double value, double min, double max) {

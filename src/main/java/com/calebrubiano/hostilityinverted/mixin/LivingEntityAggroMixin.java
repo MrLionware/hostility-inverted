@@ -29,7 +29,7 @@ public abstract class LivingEntityAggroMixin {
             return;
         }
 
-        if (HostilityInvertedMod.isOriginalHostileMob(mob)) {
+        if (HostilityInvertedMod.isInvertedHostileMob(mob)) {
             cir.setReturnValue(false);
         }
     }
@@ -45,7 +45,7 @@ public abstract class LivingEntityAggroMixin {
             return;
         }
 
-        if (!HostilityInvertedMod.isOriginalHostileMob(mob)) {
+        if (!HostilityInvertedMod.isInvertedHostileMob(mob)) {
             return;
         }
 

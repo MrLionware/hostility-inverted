@@ -20,15 +20,21 @@ public abstract class MobEntityTargetMixin {
         }
 
         MobEntity mob = (MobEntity) (Object) this;
-        if (!HostilityInvertedMod.isOriginalHostileMob(mob)) {
+        if (!HostilityInvertedMod.isInvertedHostileMob(mob)) {
             return;
         }
 
+        LivingEntity villageDefenderTarget = HostilityInvertedMod.findClosestVillageDefenderTarget(mob);
         ci.cancel();
 
         if (mob.getAttacker() instanceof PlayerEntity) {
             mob.setAttacker(null);
         }
+        if (villageDefenderTarget != null) {
+            mob.setTarget(villageDefenderTarget);
+            return;
+        }
+
         mob.setAttacking(false);
 
         if (mob instanceof CreeperEntity creeper) {
@@ -46,7 +52,7 @@ public abstract class MobEntityTargetMixin {
         }
 
         MobEntity mob = (MobEntity) (Object) this;
-        if (!HostilityInvertedMod.isOriginalHostileMob(mob)) {
+        if (!HostilityInvertedMod.isInvertedHostileMob(mob)) {
             return;
         }
 

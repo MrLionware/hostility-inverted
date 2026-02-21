@@ -1,8 +1,10 @@
 package com.calebrubiano.hostilityinverted.mixin;
 
+import com.calebrubiano.hostilityinverted.HostilityInvertedMod;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.LivingEntity;
 import net.minecraft.entity.ai.brain.MemoryModuleType;
+import net.minecraft.entity.mob.MobEntity;
 import net.minecraft.entity.mob.WardenEntity;
 import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.server.world.ServerWorld;
@@ -26,6 +28,9 @@ public abstract class WardenEntityPassiveMixin {
         require = 0
     )
     private void illagerUprising$denyPlayerAsValidTarget(Entity entity, CallbackInfoReturnable<Boolean> cir) {
+        if (!illagerUprising$shouldInvertWarden()) {
+            return;
+        }
         if (entity instanceof PlayerEntity) {
             cir.setReturnValue(false);
         }
@@ -38,6 +43,9 @@ public abstract class WardenEntityPassiveMixin {
         require = 0
     )
     private static void illagerUprising$disableWardenDarkness(ServerWorld world, Vec3d pos, Entity sourceEntity, int range, CallbackInfo ci) {
+        if (!(sourceEntity instanceof MobEntity mob) || !HostilityInvertedMod.isInvertedHostileMob(mob)) {
+            return;
+        }
         ci.cancel();
     }
 
@@ -48,6 +56,9 @@ public abstract class WardenEntityPassiveMixin {
         require = 0
     )
     private void illagerUprising$denyPlayerAngerSimple(Entity entity, CallbackInfo ci) {
+        if (!illagerUprising$shouldInvertWarden()) {
+            return;
+        }
         if (entity instanceof PlayerEntity player) {
             clearPlayerAggro(player);
             ci.cancel();
@@ -61,6 +72,9 @@ public abstract class WardenEntityPassiveMixin {
         require = 0
     )
     private void illagerUprising$denyPlayerAngerDetailed(Entity entity, int amount, boolean listening, CallbackInfo ci) {
+        if (!illagerUprising$shouldInvertWarden()) {
+            return;
+        }
         if (entity instanceof PlayerEntity player) {
             clearPlayerAggro(player);
             ci.cancel();
@@ -74,6 +88,9 @@ public abstract class WardenEntityPassiveMixin {
         require = 0
     )
     private void illagerUprising$denyPlayerAttackTarget(LivingEntity target, CallbackInfo ci) {
+        if (!illagerUprising$shouldInvertWarden()) {
+            return;
+        }
         if (target instanceof PlayerEntity player) {
             clearPlayerAggro(player);
             ci.cancel();
@@ -82,6 +99,10 @@ public abstract class WardenEntityPassiveMixin {
 
     @Inject(method = "tick", at = @At("HEAD"), require = 0)
     private void illagerUprising$clearPlayerAggroEachTick(CallbackInfo ci) {
+        if (!illagerUprising$shouldInvertWarden()) {
+            return;
+        }
+
         WardenEntity warden = (WardenEntity) (Object) this;
 
         if (warden.getTarget() instanceof PlayerEntity playerTarget) {
@@ -108,5 +129,9 @@ public abstract class WardenEntityPassiveMixin {
         warden.getBrain().forget(MemoryModuleType.ATTACK_TARGET);
         warden.getBrain().forget(MemoryModuleType.ANGRY_AT);
         warden.getBrain().forget(MemoryModuleType.HURT_BY_ENTITY);
+    }
+
+    private boolean illagerUprising$shouldInvertWarden() {
+        return HostilityInvertedMod.isInvertedHostileMob((WardenEntity) (Object) this);
     }
 }

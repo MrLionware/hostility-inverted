@@ -3,7 +3,7 @@ plugins {
 }
 
 group = 'com.calebrubiano'
-version = '1.0.0'
+version = '1.0.1'
 
 repositories {
     mavenCentral()
@@ -23,6 +23,7 @@ dependencies {
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
     options.release = 21
+    options.compilerArgs += ['-Xlint:deprecation']
 }
 
 processResources {
