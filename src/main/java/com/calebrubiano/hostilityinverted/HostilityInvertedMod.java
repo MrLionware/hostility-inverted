@@ -301,25 +301,58 @@ public class HostilityInvertedMod implements ModInitializer {
         }
 
         long dayTime = Math.floorMod(serverWorld.getTimeOfDay(), 24000L);
-        if (dayTime >= LIGHT_INVERSION_NIGHT_VISION_TIME_ENTER_START) {
+        if (dayTime >= LIGHT_INVERSION_NIGHT_VISION_TIME_EXIT_START) {
             player.sendMessage(Text.literal("You can only sleep during the day."), true);
             return ActionResult.CONSUME;
         }
 
         var sleepResult = player.trySleep(hitResult.getBlockPos());
         if (sleepResult.left().isPresent()) {
-            Text failureMessage = sleepResult.left().get().message();
+            PlayerEntity.SleepFailureReason failureReason = sleepResult.left().get();
+            boolean isNonTimeFailure = failureReason == PlayerEntity.SleepFailureReason.TOO_FAR_AWAY
+                || failureReason == PlayerEntity.SleepFailureReason.OBSTRUCTED
+                || failureReason == PlayerEntity.SleepFailureReason.NOT_SAFE;
+            if (!isNonTimeFailure
+                && player instanceof ServerPlayerEntity serverPlayer
+                && serverPlayer.isAlive()
+                && !serverPlayer.isSleeping()
+                && shouldAllowInvertedDaySleep(serverPlayer)) {
+                serverPlayer.sleep(hitResult.getBlockPos());
+                serverWorld.updateSleepingPlayers();
+                queuePendingInvertedSleepWake(serverPlayer, serverWorld);
+                return ActionResult.CONSUME;
+            }
+
+            Text failureMessage = failureReason.message();
             if (failureMessage != null) {
                 player.sendMessage(failureMessage, true);
             }
             return ActionResult.CONSUME;
         }
 
+        queuePendingInvertedSleepWake(player, serverWorld);
+        return ActionResult.CONSUME;
+    }
+
+    public static boolean shouldAllowInvertedDaySleep(ServerPlayerEntity player) {
+        if (!isSurvivalPlayer(player)) {
+            return false;
+        }
+
+        ServerWorld world = player.getEntityWorld();
+        if (world.getRegistryKey() != World.OVERWORLD) {
+            return false;
+        }
+
+        long dayTime = Math.floorMod(world.getTimeOfDay(), 24000L);
+        return dayTime < LIGHT_INVERSION_NIGHT_VISION_TIME_EXIT_START;
+    }
+
+    private static void queuePendingInvertedSleepWake(PlayerEntity player, ServerWorld world) {
         PENDING_INVERTED_SLEEP_WAKES.put(
             player.getUuid(),
-            new PendingInvertedSleepWake(serverWorld.getRegistryKey(), serverWorld.getTime() + INVERTED_SLEEP_ANIMATION_TICKS)
+            new PendingInvertedSleepWake(world.getRegistryKey(), world.getTime() + INVERTED_SLEEP_ANIMATION_TICKS)
         );
-        return ActionResult.CONSUME;
     }
 
     private static void completeBasicTrade(PlayerEntity player, Entity trader, ItemStack payment) {

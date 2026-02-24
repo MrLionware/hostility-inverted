@@ -58,7 +58,7 @@ Build it with:
 
 Output jar:
 
-`paper/build/libs/hostility-inverted-paper-1.0.1.jar`
+`paper/build/libs/hostility-inverted-paper-1.0.2.jar`
 
 Admin command:
 

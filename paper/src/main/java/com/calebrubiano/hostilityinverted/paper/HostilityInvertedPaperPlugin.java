@@ -531,7 +531,7 @@ public final class HostilityInvertedPaperPlugin extends JavaPlugin implements Li
         }
 
         long dayTime = Math.floorMod(world.getTime(), 24000L);
-        if (dayTime >= LIGHT_INVERSION_NIGHT_VISION_TIME_ENTER_START) {
+        if (dayTime >= LIGHT_INVERSION_NIGHT_VISION_TIME_EXIT_START) {
             event.setCancelled(true);
             player.sendMessage("You can only sleep during the day.");
             return;
